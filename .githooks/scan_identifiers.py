@@ -47,6 +47,14 @@ a documentation address, not to reach for the allow marker.
 Google Calendar group IDs and OAuth client IDs (5.7.0, merged from the
 ~/scripts fork) are blocked unless their variable part is a template stand-in.
 
+Google OAuth CREDENTIALS (5.8.0) — access tokens, refresh tokens and client
+secrets — are blocked and, like AWS key IDs and PEM headers, cannot be waived
+with the allow marker. They are the one non-AWS gap left after gitleaks: a
+probe against gitleaks 8.30.1 showed it catches GitHub, Stripe, Slack, OpenAI,
+Anthropic, GCP API keys and the rest of the common providers on shape alone,
+but these three only when a variable name or curl header supplies context. A
+bare refresh token was missed every time.
+
 WHAT --staged-diff SCANS, AND WHY IT IS THREE THINGS
 ----------------------------------------------------
 Added diff lines alone were not enough. The 2026-08-03 review found two ways to
@@ -97,7 +105,7 @@ import subprocess
 import sys
 import unicodedata
 
-SCANNER_VERSION = "5.7.0"
+SCANNER_VERSION = "5.8.0"
 
 # AWS's own documentation example account IDs — never real.
 EXAMPLE_ACCOUNT_IDS = frozenset(
@@ -350,6 +358,30 @@ RE_GOOGLE_CALENDAR_ID = re.compile(
 )
 RE_GOOGLE_OAUTH_CLIENT = re.compile(
     r"(\d{6,}-[A-Za-z0-9_-]{8,})\.apps\.googleusercontent\.com", re.IGNORECASE
+)
+
+# Google OAuth CREDENTIALS (5.8.0). Unlike the two identifiers above these are
+# live secrets: an access token is a bearer credential for up to an hour, a
+# refresh token mints new access tokens until revoked, and a client secret plus
+# the client ID impersonates the app. Each has a fixed, provider-reserved
+# prefix, so the shape alone is enough and no context word is needed.
+#
+# Minimum lengths sit far below real values (access tokens run ~150+ chars,
+# refresh tokens ~100, client secrets 28 after the prefix) so a truncated paste
+# still blocks, and far above prose: the refresh-token floor of 30 is what keeps
+# Python floor division against a long name from matching. A survey of every
+# install repo on 2026-11-29 found zero hits of any of the three, real or false.
+#
+# Case-SENSITIVE on purpose: the prefixes are fixed strings, and folding case
+# would only add false positives.
+RE_GOOGLE_ACCESS_TOKEN = re.compile(r"(?<![0-9A-Za-z])ya29\.([0-9A-Za-z_-]{20,})")
+RE_GOOGLE_REFRESH_TOKEN = re.compile(r"(?<![0-9A-Za-z/])1//([0-9A-Za-z_-]{30,})")
+RE_GOOGLE_CLIENT_SECRET = re.compile(r"(?<![0-9A-Za-z])GOCSPX-([0-9A-Za-z_-]{20,})")
+
+GOOGLE_CREDENTIAL_RULES = (
+    ("google-oauth-access-token", RE_GOOGLE_ACCESS_TOKEN),
+    ("google-oauth-refresh-token", RE_GOOGLE_REFRESH_TOKEN),
+    ("google-oauth-client-secret", RE_GOOGLE_CLIENT_SECRET),
 )
 
 
@@ -849,6 +881,14 @@ def scan_line(line: str, honor_allow_marker: bool = True) -> str | None:
         if RE_PEM.search(subject):
             return "private-key-header"
 
+        # Live credentials, so unwaivable for the same reason as the two
+        # above. Only a template stand-in (zeroed, xxxx, SHOUTING, "example")
+        # passes, through the same predicate _mask uses.
+        for rule, pattern in GOOGLE_CREDENTIAL_RULES:
+            for match in pattern.finditer(subject):
+                if not _is_placeholder_google_id(match.group(1)):
+                    return rule
+
     if allowed:
         return None
 
@@ -1041,6 +1081,8 @@ def _mask(text: str) -> str:
     text = RE_PEM.sub("<redacted-key-header>", text)
     text = RE_GOOGLE_CALENDAR_ID.sub(lambda m: _google(m, "<redacted-calendar-id>"), text)
     text = RE_GOOGLE_OAUTH_CLIENT.sub(lambda m: _google(m, "<redacted-oauth-client-id>"), text)
+    for _, pattern in GOOGLE_CREDENTIAL_RULES:
+        text = pattern.sub(lambda m: _google(m, "<redacted-google-credential>"), text)
     text = RE_ARN_S3_BUCKET.sub(_bucket, text)
     # Same three forms scan_line now blocks on, redacted with the same filter.
     text = RE_S3_VHOST.sub(_vhost, text)
@@ -1860,6 +1902,13 @@ def _report_hits(hits, allow_marker_usable: bool = True) -> None:
         print("  198.51.100.0/24, 203.0.113.0/24, or 2001:db8::/32. A four-part", file=e)
         print("  version string that looks like an address is a known false positive.", file=e)
         print("", file=e)
+    credential_rules = {rule for rule, _ in GOOGLE_CREDENTIAL_RULES}
+    if any(rule in credential_rules for _, rule in hits):
+        print("  A Google OAuth token or client secret is a live credential. Load it at", file=e)
+        print("  runtime from a gitignored file or the keychain. If it was ever pushed,", file=e)
+        print("  pasted, or shared, revoke it (Cloud Console > Credentials, or the", file=e)
+        print("  account's third-party access page); unstaging alone does not.", file=e)
+        print("", file=e)
     if allow_marker_usable:
         print("  If a line is genuinely fine — a real UUID whose tail is 12 digits, or a", file=e)
         print(f"  non-AWS 12-digit number — append '{ALLOW_MARKER}' to that line.", file=e)
@@ -1903,7 +1952,7 @@ def _report_unscannable(paths: list[str]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Scan for AWS cloud identifiers.")
+    ap = argparse.ArgumentParser(description="Scan for cloud identifiers (AWS, Google, public IPs) and Google OAuth credentials.")
     # Not required at parse time so that --version works on its own; enforced
     # below instead. Previously the group was required=True, which made
     # `--version` unusable — it always died on "one of the arguments ... is
